@@ -2,6 +2,8 @@
 
 Клиент сохраняет профиль AmneziaWG и DNS-адрес из приложения. На сервере mosdns разбирает запросы, а nftables выбирает маршрут для нового IPv4-соединения. Сети из GeoIP и адреса, полученные для доменов GeoSite, выходят через российский WAN. Для остальных публичных адресов используется доступный зарубежный путь.
 
+Для нового узла выполните разделы 1–3, подраздел 4.1 и проверки из раздела 5. Для обновления действующего узла соберите mosdns по разделу 3 и перейдите к подразделу 4.2. Сборка использует сохранённый `/etc/awg-geo/site.json`.
+
 ## 1. Проверить исходную конфигурацию
 
 Установите AmneziaWG и AmneziaDNS на этом сервере через официальное приложение AmneziaVPN, включите использование AmneziaDNS в клиентском профиле и проверьте на клиенте работу интернета и DNS. Должны работать контейнеры `amnezia-awg2` и `amnezia-dns`. Для готового примера поднимите IPIP, GRE и зарубежный выход согласно инструкции. Команды ниже выполняются на входном узле из корня копии репозитория. [Туннели и зарубежный узел](exit.md)
@@ -45,7 +47,7 @@ sudoedit /etc/awg-geo/site.json
 
 На входном мосту проход к mosdns (UDP/TCP `1053` на `BRIDGE_GW`) разрешён для сетевого интерфейса самого хоста по loopback и для пакетов с MAC контейнера AWG. Для пакетов с моста источником должен быть либо его Docker-адрес, либо `CLIENT_NET`. Существующий входной межсетевой экран хоста также должен разрешать эти запросы. На зарубежный узел из туннелей разрешены `CLIENT_CIDR` и российские `100.65.1.1/32`, `100.65.2.1/32`, которыми подписаны пробы и запросы к Cloudflare DNS. Внешней системе мониторинга достаточно читать результаты локальных проверок предусмотренным у вас способом. Прослушивание DNS на публичном WAN для этого не требуется.
 
-## 3. Собрать DNS и загрузить базы
+## 3. Собрать и проверить mosdns
 
 Выполните этот блок в одной оболочке. Для mosdns `v5.3.4` нужен Go **1.24.9 или новее**. Проверьте версию командой `go version`. На Ubuntu с Go 1.21+ можно получить минимальную версию через механизм Go toolchains. Если установлен подходящий Go, пропустите команду с `GOTOOLCHAIN`. [Версия в go.mod](https://github.com/IrineSistiana/mosdns/blob/v5.3.4/go.mod)
 
@@ -58,25 +60,35 @@ sudo cat /etc/awg-geo/site.json > "$build/site.json"
 python3 ru/render.py "$build/site.json" "$build/config"
 sh ru/mosdns-ipv6hint/build.sh "$build/mosdns"
 python3 -B ru/mosdns-ipv6hint/verify_wire.py --mosdns "$build/mosdns"
+```
 
+Скрипт сверяет контрольную сумму модуля mosdns, проверяет зависимости по `go.sum` и запускает Go-тесты фильтра. Тест `verify_wire.py` проверяет собранный бинарник на синтетических DNS-ответах по UDP и TCP. Фильтр возвращает локальный пустой NOERROR для AAAA, удаляет адресные IPv6-записи из секций ответа и `ipv6hint` из HTTPS/SVCB с учётом обязательных параметров. Для изменённых наборов снимаются подписи RRSIG и флаг AD ответа. IPv4-адреса продолжают выдаваться. [Исходник и тесты фильтра](../ru/mosdns-ipv6hint/)
+
+## 4. Установить файлы и применить конфигурацию
+
+### 4.1. Первичная установка
+
+Продолжайте в той же оболочке, где задана переменная `build`.
+
+```sh
 sudo install -d -m 0755 /usr/local/lib/awg-geo /var/lib/awg-geo
-sudo install -m 0755 ru/ad_update.py /usr/local/lib/awg-geo/
-sudo python3 /usr/local/lib/awg-geo/ad_update.py --no-restart
-sudo install -m 0755 "$build/mosdns" "$build/config/router" "$build/config/apply-data" ru/geo_update.py ru/health ru/rollback /usr/local/lib/awg-geo/
+sudo install -m 0755 "$build/mosdns" "$build/config/router" "$build/config/apply-data" ru/geo_update.py ru/ad_update.py ru/health ru/rollback /usr/local/lib/awg-geo/
 sudo install -m 0644 "$build/config/routing.nft" "$build/config/cloudflare.nft" /usr/local/lib/awg-geo/
 sudo install -m 0644 "$build/config/mosdns.yaml" /etc/awg-geo/
+```
+
+Подготовьте оба рекламных списка и обе геобазы перед первым запуском служб. Режим `--no-apply` сохраняет проверенные версии GeoIP и GeoSite на диске. При ошибке загрузки повторите блок перед переходом к запуску служб.
+
+```sh
+sudo python3 /usr/local/lib/awg-geo/ad_update.py --no-restart
+sudo test -s /var/lib/awg-geo/adlists/current/adguard.txt
+sudo test -s /var/lib/awg-geo/adlists/current/stevenblack.txt
 sudo python3 /usr/local/lib/awg-geo/geo_update.py --no-apply
 sudo test -s /var/lib/awg-geo/geoip/current/rules.txt
 sudo test -s /var/lib/awg-geo/geosite/current/rules.txt
 ```
 
-При первой установке `ad_update.py --no-restart` подготавливает оба рекламных списка до запуска нового mosdns. Движок AdGuard читает исключения, маски, регулярные выражения и приоритеты правил. Для записей StevenBlack учитывается точное имя. Файлы списков остаются на узле РФ. [Исходный код и лицензия urlfilter](https://github.com/AdguardTeam/urlfilter/tree/v0.21.0)
-
-Скрипт сверяет контрольную сумму модуля mosdns, проверяет зависимости по `go.sum` и запускает Go-тесты фильтра. Тест `verify_wire.py` проверяет собранный бинарник на синтетических DNS-ответах по UDP и TCP. Фильтр возвращает локальный пустой NOERROR для AAAA, удаляет адресные IPv6-записи из секций ответа и `ipv6hint` из HTTPS/SVCB с учётом обязательных параметров. Для изменённых наборов снимаются подписи RRSIG и флаг AD ответа. IPv4-адреса продолжают выдаваться. [Исходник и тесты фильтра](../ru/mosdns-ipv6hint/)
-
-При первой загрузке `--no-apply` записывает проверенные базы на диск. Если один источник недоступен, команда завершится с ошибкой. Повторите её и проверьте оба файла перед включением служб.
-
-## 4. Запустить службы
+Движок AdGuard учитывает исключения, маски, регулярные выражения и приоритеты правил. Для записей StevenBlack учитывается точное имя. Файлы списков остаются на узле РФ. При старте `awg-geo-base.service` загружает подготовленные сети GeoIP в `ru_nets`. [Исходный код и лицензия urlfilter](https://github.com/AdguardTeam/urlfilter/tree/v0.21.0)
 
 ```sh
 set -eu
@@ -89,7 +101,57 @@ sudo systemctl start awg-geo-health.service
 sudo systemctl list-timers --all 'awg-geo-*'
 ```
 
-При обновлении действующего узла сохраните текущие `/etc/awg-geo/mosdns.yaml` и `/usr/local/lib/awg-geo/mosdns` перед установкой новых файлов. Используйте существующий `site.json`. После подготовки обоих рекламных списков и установки сборки из раздела 3 выполните `sudo /usr/local/lib/awg-geo/apply-data geosite`. Команда проверит конфигурацию на временном локальном порту, перезапустит DNS и дождётся ответа. Затем проверьте разрешённое и заблокированное имя с подключённого клиента. [Проверка DNS](verify.md#2-проверить-dns-с-устройства-клиента)
+### 4.2. Обновление действующего узла
+
+Перейдите сюда после сборки и проверки по разделу 3. Убедитесь, что все три службы активны, и выполните обновление DNS между запусками `awg-geo-update.service`. GeoIP и GeoSite используются из текущих снимков. Для планового или ручного обновления геобаз используйте `awg-geo-update.service` из раздела 6. При смене версии GeoIP эта служба применяет новую базу к активному набору `ru_nets`.
+
+```sh
+sudo systemctl is-active awg-geo-base.service awg-geo-dns.service awg-geo-router.service
+sudo systemctl list-timers --all awg-geo-update.timer
+backup=$(sudo mktemp -d /etc/awg-geo/dns-backup.XXXXXX)
+sudo cp -p /etc/awg-geo/mosdns.yaml /usr/local/lib/awg-geo/mosdns /usr/local/lib/awg-geo/apply-data /etc/systemd/system/awg-geo-dns.service "$backup/"
+printf 'Резервная копия DNS: %s\n' "$backup"
+```
+
+Если на узле уже установлен предыдущий таймер рекламных списков, остановите его и дождитесь завершения разового обновления перед заменой скрипта.
+
+```sh
+if sudo systemctl cat awg-geo-ad-update.timer >/dev/null 2>&1; then
+    sudo systemctl stop awg-geo-ad-update.timer
+    while [ "$(sudo systemctl show -p ActiveState --value awg-geo-ad-update.service)" = activating ]; do
+        sleep 1
+    done
+fi
+sudo install -m 0755 ru/ad_update.py ru/rollback /usr/local/lib/awg-geo/
+```
+
+При переходе с версии без блокировки рекламы загрузите оба списка. Текущий DNS продолжит работать со своей конфигурацией.
+
+```sh
+sudo python3 /usr/local/lib/awg-geo/ad_update.py --no-restart
+```
+
+При переходе с версии, где `adguard.txt` и `stevenblack.txt` лежат непосредственно в `/var/lib/awg-geo/adlists`, перенесите сохранённую пару в снимок. При повторном запуске команда использует существующий снимок `adlists/current`.
+
+```sh
+sudo python3 /usr/local/lib/awg-geo/ad_update.py --migrate-only
+```
+
+После выбранного шага проверьте наличие обоих списков в `adlists/current` и примените новую конфигурацию DNS.
+
+```sh
+sudo test -s /var/lib/awg-geo/adlists/current/adguard.txt
+sudo test -s /var/lib/awg-geo/adlists/current/stevenblack.txt
+sudo install -m 0755 "$build/mosdns" "$build/config/apply-data" /usr/local/lib/awg-geo/
+sudo install -m 0644 "$build/config/mosdns.yaml" /etc/awg-geo/
+sudo install -m 0644 ru/systemd/awg-geo-dns.service ru/systemd/awg-geo-ad-update.service ru/systemd/awg-geo-ad-update.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo /usr/local/lib/awg-geo/apply-data geosite
+sudo systemctl enable --now awg-geo-ad-update.timer
+sudo systemctl list-timers --all awg-geo-ad-update.timer
+```
+
+`apply-data geosite` проверяет конфигурацию на временном локальном порту, перезапускает DNS и ждёт ответа. Проверьте разрешённое и заблокированное имя с подключённого клиента. [Проверка DNS](verify.md#2-проверить-dns-с-устройства-клиента)
 
 На мосту правила nftables различают пакеты клиентов по исходной сети и MAC контейнера. В пространстве имён AWG собственная цепочка NAT сохраняет адрес клиента для публичных назначений, а запросы к `DNS_IP:53` передаются в mosdns. Для российских доменов mosdns обращается к базовому Яндекс DNS по TLS и заносит IPv4 ответа в оба набора nftables. Остальные имена он передаёт штатному AmneziaDNS. Отдельные правила для `1.1.1.1` и `1.0.0.1` охватывают исходящие запросы самого хоста и контейнера AmneziaDNS.
 
@@ -125,13 +187,15 @@ dig @"$gateway" -p 1053 ya.ru AAAA
 
 ## 6. Ежедневное обновление
 
-`awg-geo-ad-update.timer` проверяет AdGuard DNS filter и StevenBlack hosts **в 04:30 МСК (01:30 UTC)**. `Persistent=true` позволяет выполнить пропущенное обновление после простоя. При пустом или повреждённом ответе сохраняется предыдущий список этого источника. Если правила изменились, обновлятор проверяет их на отдельном экземпляре mosdns, перезапускает рабочий DNS и проверяет ответ. При ошибке применения восстанавливаются предыдущие файлы. Если правила совпали, рабочий процесс продолжает обслуживать запросы.
+`awg-geo-ad-update.timer` проверяет AdGuard DNS filter и StevenBlack hosts **в 04:30 МСК (01:30 UTC)**. `Persistent=true` позволяет выполнить пропущенное обновление после простоя. Корректная непустая версия применяется целиком, в том числе при значительном сокращении. При пустом или повреждённом ответе сохраняется предыдущий список этого источника.
+
+Если правила изменились, обновлятор проверяет оба файла вместе на отдельном экземпляре mosdns. Только после успешного ответа он атомарно переключает `adlists/current` на новый комплект и перезапускает рабочий DNS. При отказе предпроверки клиентские запросы продолжает обслуживать прежний процесс. При ошибке запуска рабочей службы обновлятор возвращает прежний комплект. Журнал на диске позволяет завершить прерванное переключение или откат при следующем запуске обновлятора.
 
 ```sh
 sudo systemctl list-timers --all awg-geo-ad-update.timer
 sudo systemctl start awg-geo-ad-update.service
 sudo journalctl -u awg-geo-ad-update.service -n 20 --no-pager
-sudo wc -l /var/lib/awg-geo/adlists/adguard.txt /var/lib/awg-geo/adlists/stevenblack.txt
+sudo wc -l /var/lib/awg-geo/adlists/current/adguard.txt /var/lib/awg-geo/adlists/current/stevenblack.txt
 ```
 
 `awg-geo-update.timer` запускает обновление в **01:15 UTC** (04:15 UTC+3). `Persistent=true` позволяет наверстать пропущенный запуск после простоя. Обновлятор загружает `geoip.dat` и `geosite.dat` из последнего релиза, проверяет размер и SHA-256, извлекает IPv4 категории `RU` и доменные правила `CATEGORY-RU`. Для каждой базы отдельно хранятся `current` и при наличии `previous`. [Релизы RunetFreedom](https://github.com/runetfreedom/russia-v2ray-rules-dat/releases)
@@ -144,6 +208,12 @@ sudo journalctl -u awg-geo-update.service -n 25 --no-pager
 sudo cat /var/lib/awg-geo/geoip/current/metadata.json /var/lib/awg-geo/geosite/current/metadata.json
 ```
 
+Если на действующем узле ранее запускали `geo_update.py --no-apply`, загрузите существующий снимок GeoIP в `ru_nets` одной транзакцией nftables. Команда использует ту же блокировку, что и обновлятор.
+
+```sh
+sudo flock /var/lib/awg-geo/.update.lock /usr/local/lib/awg-geo/apply-data geoip
+```
+
 ## 7. Откат и повторный запуск
 
 Чтобы вернуть обычную обработку трафика Amnezia на входном узле, выполните команду с установленными параметрами действующей конфигурации. Она остановит три таймера и собственные службы, снимет правила проекта в контейнере и на хосте и удалит `inet awg_geo` после сохранения DNS-наборов. Файлы баз и конфигурация останутся для восстановления. Переподключите тестового клиента и проверьте DNS, прямой выход и отсутствие таблицы.
@@ -154,7 +224,7 @@ sudo nft list tables
 sudo systemctl is-active docker.service
 ```
 
-Если меняются мост, шлюз, сеть клиентов или интерфейс WAN, сначала выполните откат со старыми файлами. Затем отредактируйте `site.json`, сгенерируйте и установите новые файлы по разделу 3. При сохранённых проверенных базах достаточно повторить разделы 4 и 5. Для полного вывода из эксплуатации остановите службы зарубежного выхода и туннелей по инструкции второго узла. [Управление туннелями и WARP](exit.md)
+Если меняются мост, шлюз, сеть клиентов или интерфейс WAN, сначала выполните откат со старыми файлами. Затем отредактируйте `site.json`, соберите mosdns по разделу 3, установите файлы и запустите службы по подразделу 4.1. При наличии проверенных геобаз и обоих рекламных списков пропустите блок подготовки данных. Повторите проверки из раздела 5. Для полного вывода из эксплуатации остановите службы зарубежного выхода и туннелей по инструкции второго узла. [Управление туннелями и WARP](exit.md)
 
 ## Тесты без клиентского трафика
 

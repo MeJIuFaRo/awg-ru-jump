@@ -13,10 +13,13 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+import re
 
 ROOT = Path("/var/lib/awg-geo")
 LIB = Path("/usr/local/lib/awg-geo")
 CONFIG = Path("/etc/awg-geo/mosdns.yaml")
+DNS_RUNTIME = Path("/run/awg-geo-dns")
+ADLIST_MATCHER = re.compile(r"(?m)^([ \t]*-[ \t]+)[\"']?ad_blocked[ \t]+[^\n]+$")
 FAMILY_TABLE = "inet awg_geo"
 NFT = "/usr/sbin/nft"
 
@@ -91,16 +94,43 @@ def await_dns(host, port, process=None):
         time.sleep(0.15)
     raise RuntimeError(f"DNS listener {host}:{port} did not answer")
 
-def apply_geosite():
-    if not (ROOT / "geosite/current/rules.txt").stat().st_size:
-        raise RuntimeError("Empty GeoSite matcher")
-    # Load the candidate matcher in an isolated listener before touching active DNS.
+def pin_adlists(work):
+    from ad_update import read_pair
+
+    pair = read_pair(ROOT / "adlists")
+    pinned = work / "adlists"
+    pinned.mkdir(exist_ok=True)
+    for name, data in pair.items():
+        (pinned / name).write_bytes(data)
+    return pinned
+
+
+def dns_config(work, candidate=None):
+    config = CONFIG.read_text(encoding="utf-8")
+    matches = list(ADLIST_MATCHER.finditer(config))
+    if not matches and candidate is None:
+        return config  # Allow the original resolver before ad filtering is configured.
+    if len(matches) != 1:
+        raise ValueError("expected one ad_blocked matcher in the DNS configuration")
+    pinned = candidate if candidate is not None else pin_adlists(work)
+    return ADLIST_MATCHER.sub(lambda match: match[1] + json.dumps(f"ad_blocked {pinned}"), config)
+
+
+def prepare_dns():
+    # Keep both files available at immutable paths through normal service startup.
+    config = dns_config(DNS_RUNTIME)
+    (DNS_RUNTIME / "mosdns.yaml").write_text(config, encoding="utf-8")
+
+
+def preflight_dns(candidate=None):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     with tempfile.TemporaryDirectory(prefix="awg-geo-check-", dir="/run") as work:
-        cfg = Path(work) / "check.yaml"
-        cfg.write_text(CONFIG.read_text().replace("@BRIDGE_GW@:1053", f"127.0.0.1:{port}"))
+        work = Path(work)
+        cfg = work / "check.yaml"
+        config = dns_config(work, candidate)
+        cfg.write_text(config.replace("@BRIDGE_GW@:1053", f"127.0.0.1:{port}"), encoding="utf-8")
         proc = subprocess.Popen([LIB / "mosdns", "start", "-c", cfg, "-d", work])
         try:
             await_dns("127.0.0.1", port, proc)
@@ -108,9 +138,20 @@ def apply_geosite():
             if proc.poll() is None:
                 proc.terminate()
             proc.wait(timeout=5)
+
+
+def restart_dns():
     subprocess.run(["systemctl", "reset-failed", "awg-geo-dns.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(["systemctl", "restart", "awg-geo-dns.service"], check=True)
     await_dns("@BRIDGE_GW@", 1053)
+
+
+def apply_geosite():
+    if not (ROOT / "geosite/current/rules.txt").stat().st_size:
+        raise RuntimeError("Empty GeoSite matcher")
+    preflight_dns()
+    restart_dns()
+
 
 def rotate():
     state = ROOT / "dns-rotation.json"
@@ -137,6 +178,8 @@ def start_base():
 
 if __name__ == "__main__":
     actions = {"geoip": load_geoip, "geosite": apply_geosite, "rotate": rotate,
+               "adlists-preflight": lambda: preflight_dns(Path(sys.argv[2])),
+               "dns-prepare": prepare_dns, "dns-restart": restart_dns,
                "base-start": start_base, "snapshot": save_dns, "checkpoint": lambda: save_dns(periodic=True)}
     if sys.argv[1] in ("rotate", "base-start", "snapshot", "checkpoint"):
         with (ROOT / ".dns-checkpoint.lock").open("a+") as lock:

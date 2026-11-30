@@ -5,7 +5,9 @@ Wants=docker.service
 After=awg-geo-base.service docker.service
 
 [Service]
-ExecStart=/usr/local/lib/awg-geo/mosdns start -c /etc/awg-geo/mosdns.yaml -d /etc/awg-geo
+RuntimeDirectory=awg-geo-dns
+ExecStartPre=/usr/local/lib/awg-geo/apply-data dns-prepare
+ExecStart=/usr/local/lib/awg-geo/mosdns start -c /run/awg-geo-dns/mosdns.yaml -d /etc/awg-geo
 Restart=on-failure
 RestartSec=3s
 NoNewPrivileges=yes
