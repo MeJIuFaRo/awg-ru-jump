@@ -1,6 +1,10 @@
 #!/bin/sh
 # Return AmneziaWG clients to the original direct Russian route.
 set -eu
+if systemctl cat awg-geo-ad-update.timer >/dev/null 2>&1; then
+    systemctl disable --now awg-geo-ad-update.timer
+    systemctl stop awg-geo-ad-update.service
+fi
 systemctl disable --now awg-geo-reconcile.timer awg-geo-health.timer awg-geo-update.timer
 systemctl stop awg-geo-reconcile.service awg-geo-health.service awg-geo-update.service
 systemctl disable --now awg-geo-router.service

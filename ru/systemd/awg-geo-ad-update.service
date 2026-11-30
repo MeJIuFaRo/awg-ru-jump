@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh DNS ad filters for AmneziaWG clients
+Wants=network-online.target
+After=network-online.target awg-geo-base.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/awg-geo/ad_update.py
+TimeoutStartSec=15min
