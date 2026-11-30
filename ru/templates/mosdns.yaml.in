@@ -41,6 +41,9 @@ plugins:
           - qtype 28
         exec: reject 0
       - matches:
+          - ad_blocked /var/lib/awg-geo/adlists
+        exec: reject 3
+      - matches:
           - qname $russian_names
         exec: $resolve_russian
       - matches:

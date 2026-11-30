@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Four availability cases, using real mosdns and nft in an isolated Linux network namespace.
+"""Check Geo routing and DNS filtering with real mosdns and nft in an isolated network namespace.
 
     sudo unshare --net python3 -B integration_geo.py --mosdns /usr/local/lib/awg-geo/mosdns
 """
@@ -34,7 +34,23 @@ DNS_PORT = 19553
 PHASES = {"before": 10, "after": 20}
 HOSTS = {f"{phase}.site{v}2.example": f"192.0.2.{offset + v}"
          for phase, offset in PHASES.items() for v in (1, 2)}
-HOSTS["ready.example"] = "192.0.2.254"
+HOSTS.update({
+    "ready.example": "192.0.2.254",
+    "sub.ads.example": "192.0.2.31",
+    "exact-hosts.example": "192.0.2.32",
+    "allowed.ads.example": "192.0.2.33",
+    "sub.exact-hosts.example": "192.0.2.34",
+    "ordinary.example": "192.0.2.35",
+    "blocked.site12.example": "192.0.2.36",
+    "blocked.site22.example": "192.0.2.37",
+})
+ADGUARD_LIST = """\
+||ads.example^
+@@||allowed.ads.example^
+||blocked.site12.example^
+||blocked.site22.example^
+"""
+HOSTS_LIST = "0.0.0.0 exact-hosts.example\n"
 
 
 def require(value, message):
@@ -87,6 +103,14 @@ def dns_slots(address):
     return [slot for slot in ("a", "b") if packet_matches(address, f"dns_{slot}_hits")]
 
 
+def answer_data(host, qtype):
+    if qtype == 28:
+        return socket.inet_pton(socket.AF_INET6, "2001:db8::1")
+    if qtype == 65:
+        return b"\0\x01\0"  # HTTPS ServiceMode with priority 1 and target ".".
+    return socket.inet_aton(HOSTS[host])
+
+
 def upstream_answer(query):
     pos = 12
     labels = []
@@ -96,12 +120,9 @@ def upstream_answer(query):
         pos += size + 1
     host = ".".join(labels).lower()
     qtype, = struct.unpack_from("!H", query, pos + 1)
-    if qtype == 28:
-        address = socket.inet_pton(socket.AF_INET6, "2001:db8::1")
-    else:
-        address = socket.inet_aton(HOSTS[host])
+    rdata = answer_data(host, qtype)
     header = query[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0)
-    rr = struct.pack("!HHHIH", 0xC00C, qtype, 1, 60, len(address)) + address
+    rr = struct.pack("!HHHIH", 0xC00C, qtype, 1, 60, len(rdata)) + rdata
     return host, qtype, header + query[12:pos + 5] + rr
 
 
@@ -151,7 +172,7 @@ def stub_server():
             thread.join()
 
 
-def query(host, qtype=1):
+def query(host, qtype=1, rcode=0):
     qid = os.urandom(2)
     name = b"".join(bytes([len(x)]) + x.encode() for x in host.split(".")) + b"\0"
     wire = qid + struct.pack("!5H", 0x100, 1, 0, 0, 0) + name + struct.pack("!2H", qtype, 1)
@@ -162,11 +183,13 @@ def query(host, qtype=1):
         data = sock.recv(4096)
     require(data[:2] == qid and len(data) >= 12, "invalid DNS transaction")
     flags, _, count = struct.unpack_from("!3H", data, 2)
-    require(flags & 0x800F == 0x8000, f"invalid DNS response for {host} type {qtype}")
-    if qtype == 28:
-        require(count == 0, f"unexpected AAAA answer for {host}")
+    require(flags & 0x820F == (0x8000 | rcode),
+            f"expected DNS rcode {rcode} for {host} type {qtype}, got flags {flags:#06x}")
+    if qtype == 28 or rcode:
+        require(count == 0, f"expected empty DNS answer for {host} type {qtype}")
     else:
-        require(count == 1 and data[-4:] == socket.inet_aton(HOSTS[host]), f"wrong A record for {host}")
+        expected = answer_data(host, qtype)
+        require(count == 1 and data.endswith(expected), f"wrong DNS answer for {host} type {qtype}")
 
 
 class LiveBackend:
@@ -184,9 +207,14 @@ class LiveBackend:
         self.load_geoip = functions["load_geoip"]
         self.rotate = functions["rotate"]
         self.load_geoip.__globals__.update(ROOT=root, FAMILY_TABLE=f"inet {TABLE}", NFT=shutil.which("nft"))
+        adlists = root / "adlists"
+        adlists.mkdir()
+        (adlists / "adguard.txt").write_text(ADGUARD_LIST, encoding="ascii")
+        (adlists / "stevenblack.txt").write_text(HOSTS_LIST, encoding="ascii")
         config = (rendered / "mosdns.yaml").read_text()
         for original, local in (
             ("/var/lib/awg-geo/geosite/current/rules.txt", str(root / "geosite/current/rules.txt")),
+            ("ad_blocked /var/lib/awg-geo/adlists", f"ad_blocked {adlists}"),
             (f"tcp://{values['DNS_IP']}:53", upstreams["amnezia"].url),
             (f"{values['BRIDGE_GW']}:1053", f"127.0.0.1:{DNS_PORT}"),
             ("inet,awg_geo,", f"inet,{TABLE},"),
@@ -228,6 +256,18 @@ class LiveBackend:
 
     def upstream_paths(self, host, qtype):
         return [name for name, server in self.upstreams.items() if server.received(host, qtype)]
+
+    def check_ad_filter(self, russian_host):
+        for host in ("sub.ads.example", "exact-hosts.example", russian_host):
+            for qtype, rcode in ((1, 3), (65, 3), (28, 0)):
+                query(host, qtype=qtype, rcode=rcode)
+                require(not self.upstream_paths(host, qtype), f"blocked {host} type {qtype} reached an upstream")
+            require(not dns_slots(HOSTS[host]), f"blocked {host} populated a DNS nft set")
+        for host in ("allowed.ads.example", "sub.exact-hosts.example", "ordinary.example"):
+            for qtype in (1, 65):
+                query(host, qtype=qtype)
+                paths = self.upstream_paths(host, qtype)
+                require(paths == ["amnezia"], f"wrong DNS upstreams for {host} type {qtype}: {paths}")
 
     def observe(self, phase):
         hashes = {}
@@ -288,6 +328,7 @@ def check_case(root, mosdns, upstreams, enabled):
         geosite_updated = "geosite" in enabled
         expected_paths = baseline_paths[::-1] if geosite_updated else baseline_paths
         require(new_paths == expected_paths, f"wrong active DNS upstreams: {new_paths}")
+        backend.check_ad_filter("blocked.site22.example" if geosite_updated else "blocked.site12.example")
         expected_hooks = [s for s in updater.CATEGORIES if s in enabled]
         if geosite_updated:
             expected_hooks.append("rotate")
@@ -296,7 +337,7 @@ def check_case(root, mosdns, upstreams, enabled):
         require(len(warm_slots) == (1 if geosite_updated else 2), f"wrong warm DNS sets: {warm_slots}")
         print(json.dumps(dict(available=sorted(enabled), before=before, after=after, baseline_hits=old_hits,
                               active_hits=new_hits, baseline_upstreams=old_paths, active_upstreams=new_paths,
-                              hooks=backend.hooks, warm_dns_retained=True, result="PASS")))
+                              hooks=backend.hooks, warm_dns_retained=True, ad_filter=True, result="PASS")))
     finally:
         backend.stop()
         command("nft", "delete", "table", "inet", TABLE)
