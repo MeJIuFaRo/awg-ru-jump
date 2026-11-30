@@ -77,12 +77,18 @@ sudo install -m 0644 "$build/config/routing.nft" "$build/config/cloudflare.nft" 
 sudo install -m 0644 "$build/config/mosdns.yaml" /etc/awg-geo/
 ```
 
-Подготовьте оба рекламных списка и обе геобазы перед первым запуском служб. Режим `--no-apply` сохраняет проверенные версии GeoIP и GeoSite на диске. При ошибке загрузки повторите блок перед переходом к запуску служб.
+Подготовьте оба рекламных списка и обе геобазы перед первым запуском служб. Если загрузка геобаз завершится ошибкой, повторите весь блок. При наличии `adlists/current` обновлятор проверит сохранённую пару списков без повторной загрузки. Если ссылка повреждена, один из файлов отсутствует или пуст, блок остановится. Восстановите полный снимок перед запуском служб. Режим `--no-apply` сохраняет проверенные версии GeoIP и GeoSite на диске.
 
 ```sh
-sudo python3 /usr/local/lib/awg-geo/ad_update.py --no-restart
-sudo test -s /var/lib/awg-geo/adlists/current/adguard.txt
-sudo test -s /var/lib/awg-geo/adlists/current/stevenblack.txt
+set -eu
+adlists=/var/lib/awg-geo/adlists
+if sudo test -e "$adlists/current" || sudo test -L "$adlists/current"; then
+    sudo python3 /usr/local/lib/awg-geo/ad_update.py --migrate-only
+else
+    sudo python3 /usr/local/lib/awg-geo/ad_update.py --no-restart
+fi
+sudo test -s "$adlists/current/adguard.txt"
+sudo test -s "$adlists/current/stevenblack.txt"
 sudo python3 /usr/local/lib/awg-geo/geo_update.py --no-apply
 sudo test -s /var/lib/awg-geo/geoip/current/rules.txt
 sudo test -s /var/lib/awg-geo/geosite/current/rules.txt
@@ -189,7 +195,9 @@ dig @"$gateway" -p 1053 ya.ru AAAA
 
 `awg-geo-ad-update.timer` проверяет AdGuard DNS filter и StevenBlack hosts **в 04:30 МСК (01:30 UTC)**. `Persistent=true` позволяет выполнить пропущенное обновление после простоя. Корректная непустая версия применяется целиком, в том числе при значительном сокращении. При пустом или повреждённом ответе сохраняется предыдущий список этого источника.
 
-Если правила изменились, обновлятор проверяет оба файла вместе на отдельном экземпляре mosdns. Только после успешного ответа он атомарно переключает `adlists/current` на новый комплект и перезапускает рабочий DNS. При отказе предпроверки клиентские запросы продолжает обслуживать прежний процесс. При ошибке запуска рабочей службы обновлятор возвращает прежний комплект. Журнал на диске позволяет завершить прерванное переключение или откат при следующем запуске обновлятора.
+Если правила изменились, обновлятор проверяет оба файла вместе на отдельном экземпляре mosdns. Если изменились оба источника и общая проверка не прошла, он проверяет каждый новый список с прежней версией второго. Прошедшая проверку пара атомарно становится `adlists/current`, рабочий DNS перезапускается один раз. Если обе пары работают по отдельности, обновлятор применяет новый AdGuard с прежним StevenBlack и повторяет попытку для StevenBlack при следующем запуске. Частичное обновление отмечается ошибкой в журнале службы. Если ни одна пара не прошла проверку, прежний процесс продолжает обслуживать запросы.
+
+При ошибке запуска рабочей службы обновлятор возвращает прежний комплект. Журнал на диске позволяет завершить прерванное переключение или откат при следующем запуске обновлятора.
 
 ```sh
 sudo systemctl list-timers --all awg-geo-ad-update.timer

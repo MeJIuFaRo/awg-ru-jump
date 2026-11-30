@@ -167,6 +167,57 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(self.lists(), old)
         self.assertEqual(list((self.directory / updater.SNAPSHOTS).iterdir()), [old_path])
 
+    def assert_preflight_fallback(self, accepted, selected):
+        old = self.bootstrap()
+        old_path = updater.active_snapshot(self.directory)
+        removed = {ADGUARD: b"||ads0.v1.example^\n", HOSTS: b"0.0.0.0 ad_0.v1.example\n"}
+        added = {ADGUARD: b"||fresh-adguard.example^\n", HOSTS: b"0.0.0.0 fresh-hosts.example\n"}
+        new = {name: content.replace(removed[name], added[name]) for name, content in old.items()}
+        new[HOSTS] = b"".join(sorted(new[HOSTS].splitlines(keepends=True)))
+        single = {name: {**old, name: new[name]} for name in updater.SOURCES}
+        checked = []
+
+        def preflight(candidate):
+            self.assertEqual(updater.active_snapshot(self.directory), old_path)
+            self.assertEqual(self.lists(), old)
+            self.assertFalse((self.directory / updater.ACTIVATION).exists())
+            pair = updater.snapshot_pair(candidate)
+            checked.append(pair)
+            if pair not in [single[name] for name in accepted]:
+                raise RuntimeError("candidate failed preflight")
+
+        adguard_data = b"! Title: AdGuard DNS filter\n" + new[ADGUARD]
+        hosts_data = stevenblack().replace(b"Ad_0.v1.EXAMPLE", b"Fresh-hosts.example")
+        self.assertEqual(self.update(adguard_data, hosts_data, self.restart, preflight), 1)
+        self.assertEqual(checked, [new, *single.values()])
+        self.assertFalse((self.directory / updater.ACTIVATION).exists())
+        if selected is None:
+            self.assertEqual(self.live, [])
+            self.assertEqual(self.lists(), old)
+            self.assertEqual(updater.active_snapshot(self.directory), old_path)
+            self.assertEqual(list((self.directory / updater.SNAPSHOTS).iterdir()), [old_path])
+        else:
+            self.assertEqual(self.live, [single[selected]])
+            new_live = self.lists()
+            self.assertEqual(new_live, single[selected])
+            self.assertEqual(set(new_live[selected].splitlines()) - set(old[selected].splitlines()),
+                             {added[selected].strip()})
+            self.assertEqual(set(old[selected].splitlines()) - set(new_live[selected].splitlines()),
+                             {removed[selected].strip()})
+            self.assertIn(f"{selected}: updated", self.output.getvalue())
+
+    def test_only_adguard_passes_preflight_with_the_other_previous_list(self):
+        self.assert_preflight_fallback((ADGUARD,), ADGUARD)
+
+    def test_only_stevenblack_passes_preflight_with_the_other_previous_list(self):
+        self.assert_preflight_fallback((HOSTS,), HOSTS)
+
+    def test_no_source_passes_preflight_with_the_other_previous_list(self):
+        self.assert_preflight_fallback((), None)
+
+    def test_both_sources_pass_separately_and_first_source_wins(self):
+        self.assert_preflight_fallback(tuple(updater.SOURCES), next(iter(updater.SOURCES)))
+
     def test_failed_pointer_selection_does_not_restart_the_service(self):
         old = self.bootstrap()
         restart = MagicMock()
@@ -185,6 +236,7 @@ class RefreshTests(unittest.TestCase):
 
     def test_failed_dns_health_check_rolls_back_and_rechecks(self):
         old = self.bootstrap()
+        preflight = MagicMock(side_effect=updater.snapshot_pair)
 
         def failed_once():
             self.restart()
@@ -192,7 +244,9 @@ class RefreshTests(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, "apply-data")
 
         with self.assertRaises(subprocess.CalledProcessError):
-            self.update(adguard(2), stevenblack(2), failed_once)
+            self.update(adguard(2), stevenblack(2), failed_once, preflight)
+        preflight.assert_called_once()
+        self.assertEqual(len(self.live), 2)
         self.assertNotEqual(self.live[0], old)
         self.assertEqual(self.live[1], old)
         self.assertEqual(self.lists(), old)

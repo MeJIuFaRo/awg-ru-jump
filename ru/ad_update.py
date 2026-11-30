@@ -2,7 +2,7 @@
 """Refresh the AdGuard and StevenBlack DNS blocklists independently."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.client import HTTPException
 import ipaddress
 import json
@@ -361,26 +361,69 @@ def recover_activation(directory, restart):
         print("Completed DNS activation after an interrupted update", flush=True)
 
 
-def publish(directory, pair, previous, restart, preflight):
+@contextmanager
+def staged_snapshot(directory, pair):
     candidate = save_snapshot(directory, pair)
     try:
-        if preflight is not None:
-            preflight(candidate)
-        if restart is None:
-            with snapshot_lock(directory, exclusive=True):
-                select_snapshot(directory, candidate)
-        else:
-            write_activation(directory, candidate, previous)
-            activate(directory, candidate, previous, restart)
-        with snapshot_lock(directory, exclusive=True):
-            finish_migration(directory)
-            for snapshot in (directory / SNAPSHOTS).glob("pair-*"):
-                if snapshot not in (candidate, previous) and not snapshot.is_symlink() and snapshot.is_dir():
-                    shutil.rmtree(snapshot)
+        yield candidate
     finally:
         with snapshot_lock(directory, exclusive=True):
             if not (directory / ACTIVATION).exists() and active_snapshot(directory) != candidate:
                 shutil.rmtree(candidate)
+
+
+def choose_candidate(stage, changes, active, preflight):
+    combined = stage(changes)
+    if preflight is None:
+        return combined, changes
+    try:
+        preflight(combined)
+        return combined, changes
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        if active is None or len(changes) == 1:
+            raise
+        print(f"combined preflight failed: {error}; checking sources separately", file=sys.stderr, flush=True)
+
+    selected = None
+    accepted = {}
+    for name, rules in changes.items():
+        change = {name: rules}
+        candidate = stage(change)
+        try:
+            preflight(candidate)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"{name}: preflight failed with the previous companion list: {error}", file=sys.stderr, flush=True)
+            continue
+        if selected is None:
+            selected, accepted = candidate, change
+        else:
+            # Each source works alone, but their new rules could not be used together.
+            print(f"{name}: retaining previous rules because the combined preflight failed",
+                  file=sys.stderr, flush=True)
+    return selected, accepted
+
+
+def publish(directory, previous_rules, changes, active, restart, preflight):
+    with ExitStack() as staged:
+        def stage(updates):
+            return staged.enter_context(staged_snapshot(directory, {**previous_rules, **updates}))
+
+        candidate, accepted = choose_candidate(stage, changes, active, preflight)
+        if candidate is None:
+            return accepted
+        if restart is None:
+            with snapshot_lock(directory, exclusive=True):
+                select_snapshot(directory, candidate)
+        else:
+            write_activation(directory, candidate, active)
+            activate(directory, candidate, active, restart)
+        with snapshot_lock(directory, exclusive=True):
+            finish_migration(directory)
+    with snapshot_lock(directory, exclusive=True):
+        for snapshot in (directory / SNAPSHOTS).glob("pair-*"):
+            if snapshot not in (candidate, active) and not snapshot.is_symlink() and snapshot.is_dir():
+                shutil.rmtree(snapshot)
+    return accepted
 
 
 def existing_file(path):
@@ -427,8 +470,9 @@ def run(directory, restart, preflight=None, migrate_only=False):
         if candidates:
             if active is not None and preflight is None:
                 raise ValueError("--no-restart can only publish a new pair before initial setup")
-            publish(directory, {**previous, **candidates}, active, restart, preflight)
-            for name, data in candidates.items():
+            accepted = publish(directory, previous, candidates, active, restart, preflight)
+            failed = failed or len(accepted) != len(candidates)
+            for name, data in accepted.items():
                 count = data.count(b"\n")
                 print(f"{name}: updated ({count} rules)", flush=True)
         return int(failed)
