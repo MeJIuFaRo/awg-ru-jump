@@ -191,13 +191,34 @@ def health_cycle(committed):
     wgcf_sources = set(previous.get("wgcf_sources", []))
     if "wgcf" in results:
         wgcf_sources.update(results["wgcf"][1])
-    for path in sorted(observed_failures - old_failed):
+    # Keep untested paths queued during a trial. A successful probe cancels
+    # any outstanding deletion before new flows can use the recovered path.
+    pending = {path: addresses for path, addresses in previous.get("pending_cleanup", {}).items()
+               if path in failed}
+    for path in observed_failures - old_failed:
         if path == "wgcf" and not wgcf_sources:
             wgcf_sources = profile_sources()
-        clear_datagrams(path, wgcf_sources if path == "wgcf" else {"10.254.247.1"})
-    state = {"failed": sorted(failed), "wgcf_sources": sorted(wgcf_sources)}
+        addresses = sorted(wgcf_sources) if path == "wgcf" else ["10.254.247.1"]
+        if addresses:
+            pending[path] = addresses
+    # The recovery timer reads failed even if conntrack fails or times out.
+    state = {"failed": sorted(failed), "wgcf_sources": sorted(wgcf_sources), "pending_cleanup": pending}
     if state != previous:
         save(state)
+    errors = []
+    for path in sorted(observed_failures & pending.keys()):
+        for address in pending[path][:]:
+            try:
+                clear_datagrams(path, {address})
+            except (OSError, RuntimeError, ValueError) as exc:
+                errors.append(f"{path} {address}: {exc}")
+            else:
+                pending[path].remove(address)
+                if not pending[path]:
+                    del pending[path]
+                save(state)
+    if errors:
+        raise RuntimeError("\n".join(errors))
 
 
 def main():

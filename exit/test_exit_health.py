@@ -131,10 +131,55 @@ class HealthTests(unittest.TestCase):
                 return result(rc=1, stderr="Operation not permitted\nconntrack: 0 flow entries have been deleted.")
             return self.command(args, **kwargs)
         with patch.object(controller, "run", side_effect=denied):
-            with self.assertRaisesRegex(RuntimeError, "permitted"):
-                controller.health()
+            for _ in range(3):
+                with self.assertRaisesRegex(RuntimeError, "permitted"):
+                    controller.health()
+                self.assertEqual(controller.effective(self.active), "official")
+                state = json.loads(controller.STATE.read_text())
+                self.assertEqual(state["failed"], ["wgcf"])
+                self.assertEqual(state["pending_cleanup"], {"wgcf": ["192.0.2.19"]})
+        self.tick("official")
+        self.assertEqual(json.loads(controller.STATE.read_text())["pending_cleanup"], {})
         self.tick("official")
         self.assertEqual(len(self.deletes), 4)
+
+    def test_cleanup_deferred_during_trial_and_cancelled_on_recovery(self):
+        self.simulate()
+        self.tick("wgcf")
+        self.probes["wgcf"] = False, set()
+        with patch.object(controller, "clear_datagrams", side_effect=RuntimeError("busy")):
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                controller.health()
+        controller.PENDING.mkdir()
+        self.tick("official")
+        self.assertEqual(json.loads(controller.STATE.read_text())["pending_cleanup"], {"wgcf": ["192.0.2.19"]})
+        controller.PENDING.rmdir()
+        self.probes["wgcf"] = True, {"192.0.2.19"}
+        self.tick("wgcf")
+        self.assertFalse(self.deletes)
+        state = json.loads(controller.STATE.read_text())
+        self.assertEqual(state["failed"], [])
+        self.assertEqual(state["pending_cleanup"], {})
+
+    def test_cleanup_retries_only_unsuccessful_paths_and_addresses(self):
+        self.simulate()
+        self.tick("wgcf")
+        self.probes["wgcf"] = False, {"192.0.2.20"}
+        self.probes["official"] = False, set()
+        def partial(args, **kwargs):
+            if args[0] == "conntrack" and args[-1] in ("10.254.247.1", "192.0.2.19"):
+                return result(rc=1, stderr="busy")
+            return self.command(args, **kwargs)
+        with patch.object(controller, "run", side_effect=partial):
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                controller.health()
+        state = json.loads(controller.STATE.read_text())
+        self.assertEqual(state["failed"], ["official", "wgcf"])
+        self.assertEqual(state["pending_cleanup"], {"official": ["10.254.247.1"], "wgcf": ["192.0.2.19"]})
+        self.assertEqual([row[2] for row in self.deletes], ["192.0.2.20"] * 4)
+        self.probes["official"] = True, {"10.254.247.1"}
+        self.tick("official")
+        self.assertEqual([row[2] for row in self.deletes[4:]], ["192.0.2.19"] * 4)
 
     def test_probes_use_two_verified_tls_traces(self):
         for path, dev, source in (("wgcf", "exit-warp", "192.0.2.19"),

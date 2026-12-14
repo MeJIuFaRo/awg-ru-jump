@@ -98,7 +98,7 @@ def fake_api(fixture, args):
     with (fixture / "api.calls").open("a") as log:
         log.write("generate\n")
     scenario = (fixture / "scenario").read_text()
-    if scenario == "api-failure":
+    if scenario in ("api-failure", "dns-reload"):
         print(TEST_TOKEN)
         print((fixture / "client.key").read_text().strip(), file=sys.stderr)
         return 23
@@ -124,7 +124,7 @@ def fake_curl(fixture, args):
     if label == "new" and scenario == "interrupted":
         (fixture / "candidate.ready").touch()
         signal.pause()
-    if label == "new" or (label == "old" and scenario == "healthy"):
+    if label == "new" or (label == "old" and scenario in ("healthy", "dns-reload")):
         # Even a real reply cannot prove the candidate when the source is wrong.
         reported = OLD_ADDRESS if scenario == "unproven" else local
         print(f"warp=on\n\n{reported}")
@@ -210,6 +210,10 @@ def fixture_wrappers(directory):
         launcher = shlex.join([sys.executable, str(SELF), mode, str(directory)])
         target.write_text(f'#!/bin/sh\nexec {launcher} "$@"\n')
         target.chmod(0o700)
+    resolver = tools / "getent"
+    resolver.write_text('#!/bin/sh\n[ "$*" = "ahostsv4 warp.example" ] || exit 2\n'
+                        f'echo "{OLD_ENDPOINT.split(":")[0]} STREAM"\n')
+    resolver.chmod(0o700)
     return tools
 
 
@@ -249,7 +253,7 @@ def run_case(fixture, tools, active, source, account, scenario, secrets):
     result = subprocess.run(worker_args(tools, active, source, account, state),
                             text=True, capture_output=True, env=worker_env(tools), timeout=75)
     assert_no_secrets(result.stdout + result.stderr, secrets)
-    expected = scenario in ("healthy", "success")
+    expected = scenario in ("healthy", "success", "dns-reload")
     assert (result.returncode == 0) == expected, f"Unexpected recovery status for {scenario}"
     assert not (state / "pending").exists(), "Worker left an unfinished recovery"
     return (fixture / "api.calls").read_text().splitlines(), (fixture / "proof.calls").read_text().splitlines()
@@ -349,6 +353,21 @@ def integration(parent_mount, parent_net):
         wait_for_transport("old", OLD_ADDRESS)
         assert command("nft", "-j", "list", "table", "ip", "exit_transit") == standby, "Standby routing changed"
         print("interrupted: a fresh worker rolled back an applied candidate using the journal")
+
+        stale = "192.0.2.77:2408"
+        active.write_text(profile(key, old_peer, OLD_ADDRESS + "/32", stale))
+        named = profile(key, old_peer, OLD_ADDRESS + "/32", "warp.example:443", source=True)
+        source.write_text(named)
+        command("wg", "set", INTERFACE, "peer", old_peer, "endpoint", stale)
+        calls, proofs = run_case(fixture, tools, active, source, account, "dns-reload", secrets)
+        assert calls and f"old {OLD_ADDRESS}" in proofs, "DNS fallback did not prove the existing peer"
+        assert_profile_state(active, OLD_ADDRESS, OLD_ENDPOINT, old_peer)
+        assert source.read_text() == named, "DNS fallback replaced the original hostname"
+        stripped = command("wg-quick", "strip", str(active))
+        command("wg", "setconf", INTERFACE, "/dev/stdin", data=stripped)
+        assert_profile_state(active, OLD_ADDRESS, OLD_ENDPOINT, old_peer)
+        wait_for_transport("old", OLD_ADDRESS)
+        print("dns-reload: verified endpoint and traffic survived a fresh wg-quick profile load")
 
         calls, proofs = run_case(fixture, tools, active, source, account, "success", secrets)
         assert calls and f"new {NEW_ADDRESS}" in proofs, "The successful candidate was not proven"
