@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+# shellcheck source=/dev/null
 . /etc/ru-exit/tunnels.env
 [ "$ROLE" = exit ]
 case "$WAN_IF" in ''|*[!a-zA-Z0-9_.-]*) exit 1 ;; esac

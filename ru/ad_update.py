@@ -468,7 +468,7 @@ def run(directory, restart, preflight=None, migrate_only=False):
             print("Both valid lists are required for initial installation", file=sys.stderr, flush=True)
             return 1
         if candidates:
-            if active is not None and preflight is None:
+            if active is not None and restart is None:
                 raise ValueError("--no-restart can only publish a new pair before initial setup")
             accepted = publish(directory, previous, candidates, active, restart, preflight)
             failed = failed or len(accepted) != len(candidates)
@@ -481,6 +481,7 @@ def run(directory, restart, preflight=None, migrate_only=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, default=DIRECTORY, help="override the list directory for testing")
+    parser.add_argument("--mosdns", help="path to the new mosdns binary for --no-restart")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--no-restart", action="store_true", help="prepare lists before starting DNS")
     mode.add_argument("--migrate-only", action="store_true", help="migrate a saved pair without downloading or restarting DNS")
@@ -488,9 +489,19 @@ def main():
     offline = args.no_restart or args.migrate_only
     if args.directory != DIRECTORY and not offline:
         parser.error("a custom --directory requires --no-restart or --migrate-only")
+    if args.mosdns and not args.no_restart:
+        parser.error("--mosdns is only used with --no-restart")
+
+    def check_initial(candidate):
+        binary = args.mosdns or str(Path(APPLY).with_name("mosdns"))
+        subprocess.run([binary, "check-adlists", candidate], check=True, timeout=30)
+
     try:
-        return run(args.directory, None if offline else restart_dns,
-                   None if offline else preflight_dns, args.migrate_only)
+        if args.migrate_only:
+            return run(args.directory, None, migrate_only=True)
+        if args.no_restart:
+            return run(args.directory, None, check_initial)
+        return run(args.directory, restart_dns, preflight_dns)
     except (KeyError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"adlist update failed: {error}", file=sys.stderr, flush=True)
         return 1

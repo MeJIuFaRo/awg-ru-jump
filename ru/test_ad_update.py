@@ -90,6 +90,25 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(self.lists(), {ADGUARD: None, HOSTS: None})
         self.assertEqual(self.live, [])
 
+    def test_bootstrap_cli_requires_parseable_sources_before_publishing(self):
+        args = ["ad_update.py", "--no-restart", "--directory", str(self.directory),
+                "--mosdns", "/opt/test/mosdns"]
+        bad = b"! Title: AdGuard DNS filter\n||ads.example^$unknownmodifier\n"
+
+        def check(command, **kwargs):
+            self.assertEqual(command[:2], ["/opt/test/mosdns", "check-adlists"])
+            self.assertTrue(kwargs["check"])
+            self.assertIsNone(updater.active_snapshot(self.directory))
+            self.assertIn(b"$unknownmodifier", updater.snapshot_pair(command[2])[ADGUARD])
+            raise subprocess.CalledProcessError(1, command)
+
+        with patch("sys.argv", args), patch.object(updater, "download", side_effect=[bad, stevenblack()]), \
+                patch.object(subprocess, "run", side_effect=check) as validate, \
+                redirect_stdout(self.output), redirect_stderr(self.output):
+            self.assertEqual(updater.main(), 1)
+        validate.assert_called_once()
+        self.assertIsNone(updater.active_snapshot(self.directory))
+
     def test_only_the_valid_source_advances(self):
         self.bootstrap()
         for version, bad_source in enumerate((ADGUARD, HOSTS), 2):

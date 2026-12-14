@@ -25,11 +25,13 @@ pin_namespace() {
         return 1
     fi
     # Docker prints exactly one PID, network mode and container ID.
-    set -- $item
-    [ "$#" = 3 ] || return 1
-    [ "$1" != 0 ] || return 3
-    [ "$1" -gt 1 ] && [ "$2" = bridge ] || return 1
-    exec 8<"/proc/$1/ns/net"
+    read -r pid mode container_id extra <<EOF
+$item
+EOF
+    [ -n "$container_id" ] && [ -z "$extra" ] || return 1
+    [ "$pid" != 0 ] || return 3
+    [ "$pid" -gt 1 ] && [ "$mode" = bridge ] || return 1
+    exec 8<"/proc/$pid/ns/net"
     namespace=$(readlink "/proc/$$/fd/8")
     [ "$namespace" != "$(readlink /proc/self/ns/net)" ] || fail 'Refusing host network namespace'
     [ "$(inspect_container)" = "$item" ] || fail 'Container changed during inspection'
@@ -114,7 +116,9 @@ if ip link show dev cfw-host >/dev/null 2>&1; then
     owned_link host cfw-host || fail 'Foreign cfw-host'
     if ! ns ip link show dev cfw-in >/dev/null 2>&1; then
         # A process can keep the previous Docker namespace and veth alive.
-        [ -n "$previous" ] && [ "$previous" != "$namespace" ] || fail 'Transit peer is missing'
+        if [ -z "$previous" ] || [ "$previous" = "$namespace" ]; then
+            fail 'Transit peer is missing'
+        fi
         ip link del dev cfw-host
     fi
 fi

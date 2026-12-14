@@ -89,19 +89,50 @@ curl --noproxy '*' -4fsS --max-time 8 https://1.1.1.1/cdn-cgi/trace | grep -E '^
 
 ## 4. Проверить автоматическое переключение
 
-Выбор выхода и обновление endpoint можно проверить на Linux до запуска служб: `python3 -B -m unittest discover -s exit -p 'test_*.py'`. Тесты охватывают выбор выхода и DNS-восстановление прежнего числового профиля. Проверку полной генерации запустите на Linux с инструментами WireGuard и правами для временных сетевых пространств: `sudo python3 -B exit/test_recover_wgcf.py`. Она использует тестовый ответ API и проверяет передачу трафика, принятие новых параметров и откат. Для проверки сквозного маршрута используйте шаги ниже.
+Выбор выхода и обновление endpoint можно проверить на Linux до запуска служб: `python3 -B -m unittest discover -s exit -p 'test_*.py'`. Тесты охватывают выбор выхода и DNS-восстановление прежнего числового профиля. Интеграционную проверку генерации и повторной загрузки профиля после DNS-восстановления запустите на Linux с инструментами WireGuard и правами для временных сетевых пространств: `sudo python3 -B exit/test_recover_wgcf.py`. Она использует тестовый ответ API и проверяет передачу трафика, принятие новых параметров и откат. Для проверки сквозного маршрута используйте шаги ниже.
 
 Проводите эту проверку на тестовой установке или в согласованное окно. На зарубежном узле следующие правила блокируют исходящие локальные запросы к контрольным HTTPS-адресам по выбранному WARP-пути. Таймер реагирует на них как на отказ: выбор выхода меняется для новых клиентских соединений, а работавшие через объявленный недоступным путь потоки UDP/ICMP могут получить новую трансляцию. Элементы тестового набора истекают через две минуты.
 
+Для проверки только переключения временно остановите таймер восстановления профиля. Иначе имитация отказа может вызвать реальный запрос к API и замену параметров WireGuard. Выполняйте следующие шаги в одной оболочке. Запомните, работал ли таймер, и дождитесь завершения текущего задания. Если есть незавершённое восстановление, сначала верните таймер в прежнее состояние и разберите журнал.
+
 ```sh
+refresh_was_active=0
+pause_refresh() {
+    state=$(sudo systemctl show -p ActiveState --value exit-endpoint-refresh.timer) || return 1
+    case "$state" in
+        active)
+            refresh_was_active=1
+            sudo systemctl stop exit-endpoint-refresh.timer || return 1
+            ;;
+        inactive) ;;
+        *) return 1 ;;
+    esac
+    while :; do
+        state=$(sudo systemctl show -p ActiveState --value exit-endpoint-refresh.service) || return 1
+        case "$state" in
+            inactive|failed) break ;;
+            activating|active|deactivating) sleep 1 ;;
+            *) return 1 ;;
+        esac
+    done
+    state=$(sudo systemctl show -p ActiveState --value exit-endpoint-refresh.timer) || return 1
+    [ "$state" = inactive ] && sudo test ! -d /var/lib/exit-wgcf-recovery/pending
+}
+
 # Имя таблицы должно быть свободно.
-sudo nft -f - <<'NFT'
+if pause_refresh; then
+    sudo nft -f - <<'NFT'
 create table ip exit_probe_drill
 add set ip exit_probe_drill blocked { type ifname; flags timeout; timeout 2m; }
 add chain ip exit_probe_drill output { type filter hook output priority -10; policy accept; }
 add rule ip exit_probe_drill output oifname @blocked ip daddr { 1.1.1.1, 1.0.0.1 } tcp dport 443 counter reject with tcp reset
 NFT
+else
+    echo 'Не удалось приостановить восстановление. Пропустите проверку и верните таймер.' >&2
+fi
 ```
+
+Если таблицу создать не удалось, пропустите проверку и верните прежнее состояние таймера. Удаляйте только таблицу, которую создали сами.
 
 На каждом шаге дождитесь следующей проверки или вызовите `sudo systemctl start exit-health.service`. Выполните `sudo /usr/local/sbin/exit-health status` на зарубежном узле и откройте **новое** соединение с клиента к `https://1.1.1.1/cdn-cgi/trace`.
 
@@ -119,6 +150,14 @@ NFT
 sudo nft delete table ip exit_probe_drill
 sudo systemctl start exit-health.service
 sudo /usr/local/sbin/exit-health status
+```
+
+После удаления тестовой таблицы верните прежнее состояние таймера. Если проверку пришлось прервать, сначала удалите созданную для неё таблицу `exit_probe_drill` и дождитесь успешной проверки wgcf. Если таблица не создавалась, достаточно вернуть таймер.
+
+```sh
+if [ "$refresh_was_active" = 1 ]; then
+    sudo systemctl start exit-endpoint-refresh.timer
+fi
 ```
 
 Переключение **между серверами** проверяется отдельно. При отказе IPIP узел РФ должен выбрать GRE (`65102`), при отказе GRE — IPIP (`65101`), при потере обоих — прямой выход РФ. После восстановления обоих путей возвращается ECMP (`65100`). На РФ смотрите `/run/awg-geo/health.json`, `ip -4 route show table 61570` и журнал `awg-geo-health.service`. Его проверки используют метки `0x41570101` для IPIP и `0x41570102` для GRE.

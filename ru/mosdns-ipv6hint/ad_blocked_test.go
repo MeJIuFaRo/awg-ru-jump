@@ -87,6 +87,31 @@ func TestMatcherMissingFile(t *testing.T) {
 	}
 }
 
+func TestEachSourceNeedsARecognizedDNSRule(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name, adguard, hosts string
+		valid                bool
+	}{
+		{"unknown modifier", "||ads.example^$unknownmodifier", "0.0.0.0 exact.example", false},
+		{"only cosmetic", "example.com##.ads", "0.0.0.0 exact.example", false},
+		{"empty hosts", "||ads.example^", "# no domains", false},
+		{"single rule", "||one.example^", "0.0.0.0 exact.example", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFilter(t, dir, "adguard.txt", tc.adguard+"\n")
+			writeFilter(t, dir, "stevenblack.txt", tc.hosts+"\n")
+			m, err := newMatcher(dir)
+			if err == nil {
+				defer m.Close()
+			}
+			if (err == nil) != tc.valid {
+				t.Fatalf("newMatcher error = %v, valid = %v", err, tc.valid)
+			}
+		})
+	}
+}
+
 func writeFilter(t *testing.T, dir, name, contents string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0600); err != nil {

@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+# shellcheck source=/dev/null
 . /etc/ru-exit/tunnels.env
 case "$ROLE" in
     ingress) local_end=1; remote_end=2 ;;
@@ -10,7 +11,7 @@ check_nexthop() {
     id=$1
     pattern=$2
     current=$(ip nexthop get id "$id" 2>/dev/null || :)
-    if [ -n "$current" ] && ! printf '%s\n' "$current" | grep -Eq "^id $id $pattern[[:space:]]*$"; then
+    if [ -n "$current" ] && ! printf '%s\n' "$current" | grep -Eq "^id $id ${pattern}[[:space:]]*$"; then
         echo "Nexthop $id is already in use" >&2
         exit 1
     fi

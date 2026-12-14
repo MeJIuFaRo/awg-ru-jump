@@ -220,17 +220,17 @@ def read_link(path):
     return os.readlink(path) if path.is_symlink() else None
 
 
-def recover(directory, apply):
+def recover(directory, apply, *, reapply=True):
     journal = directory / "pending.json"
     if not journal.exists():
         return
     txn = json.loads(journal.read_text(encoding="utf-8"))
     set_link(directory / "current", txn["current"])
     set_link(directory / "previous", txn["previous"])
-    if txn["apply"] and txn["current"]:
+    if reapply and txn["apply"] and txn["current"]:
         if apply is None:
             raise RuntimeError("pending live rollback requires the apply hook")
-        apply(directory.name)
+        apply("dns-restart" if directory.name == "geosite" else directory.name)
     journal.unlink()
     log(directory.name, "rolled-back", f"current={txn['current']}")
 
@@ -254,35 +254,45 @@ def is_current(directory, source, meta):
         return False
 
 
-def update_source(directory, release, apply):
+def update_source(directory, release, apply, *, bootstrap=False):
     source = directory.name
     with tempfile.TemporaryDirectory(prefix=".stage-", dir=directory) as work:
         staged = Path(work) / "candidate"
         staged.mkdir()
         meta = prepare(source, release, staged)
         detail = f"tag={meta['tag']} sha256={meta['sha256']} count={meta['count']}"
-        if is_current(directory, source, meta):
+        unchanged = is_current(directory, source, meta)
+        if source == "geosite" and (bootstrap or not unchanged):
+            # Bootstrap may be retrying a snapshot from an older installer.
+            apply("geosite-preflight", staged / "rules.txt")
+        if unchanged:
             log(source, "unchanged", detail)
             return
+        activation = source
+        transaction = dict(current=read_link(directory / "current"),
+                           previous=read_link(directory / "previous"), apply=not bootstrap)
+        if source == "geosite":
+            transaction["geosite_verified"] = True
+            activation = "dns-restart"
         saved = Path(tempfile.mkdtemp(prefix=f"version-{meta['tag']}-", dir=directory))
         os.replace(staged, saved)
-        old = read_link(directory / "current")
         journal = directory / "pending.json"
-        atomic_text(journal, json.dumps(dict(current=old, previous=read_link(directory / "previous"),
-                                             apply=apply is not None)))
+        atomic_text(journal, json.dumps(transaction))
+        applying = False
         try:
             set_link(directory / "current", saved.name)
-            if apply is not None:
-                apply(source)
-            set_link(directory / "previous", old)
+            if not bootstrap:
+                applying = True
+                apply(activation)
+            set_link(directory / "previous", transaction["current"])
         except BaseException:
-            recover(directory, apply)
+            recover(directory, apply, reapply=applying)
             raise
         journal.unlink()
         log(source, "updated", detail)
 
 
-def run(state, apply, today=None):
+def run(state, apply, today=None, *, bootstrap=False):
     state.mkdir(parents=True, exist_ok=True)
     today = today or dt.datetime.now(dt.timezone.utc).date().isoformat()
     failed = False
@@ -297,7 +307,7 @@ def run(state, apply, today=None):
             directory = state / source
             try:
                 directory.mkdir(exist_ok=True)
-                recover(directory, apply)
+                recover(directory, None if bootstrap else apply)
                 prune(directory)
                 # A killed download can leave a staging directory behind.
                 for stale in directory.glob(".stage-*"):
@@ -305,9 +315,9 @@ def run(state, apply, today=None):
                         shutil.rmtree(stale)
                 if discovery_error is not None:
                     raise discovery_error
-                update_source(directory, release, apply)
+                update_source(directory, release, apply, bootstrap=bootstrap)
                 prune(directory)
-                if source == "geosite" and apply is not None:
+                if source == "geosite" and not bootstrap:
                     marker = directory / "last-rotation"
                     if not marker.exists() or marker.read_text().strip() != today:
                         apply("rotate")
@@ -324,8 +334,11 @@ def main():
     parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/awg-geo"))
     parser.add_argument("--no-apply", action="store_true", help="bootstrap snapshots before starting services")
     args = parser.parse_args()
-    apply = None if args.no_apply else lambda action: subprocess.run([APPLY, action], check=True)
-    return run(args.state_dir, apply)
+
+    def apply(*command):
+        subprocess.run([APPLY, *command], check=True)
+
+    return run(args.state_dir, apply, bootstrap=args.no_apply)
 
 
 if __name__ == "__main__":

@@ -249,7 +249,7 @@ def repair(iface, active, source, binary, account, state, work):
         cfg = settings(new_source)
         require(cfg["private"] == before["private"], "Generated profile has a different private identity")
     except (OSError, subprocess.SubprocessError, Failure, KeyError, ValueError):
-        # DNS-only fallback uses the existing identity, port and disk profiles.
+        # DNS-only fallback keeps the existing identity, port and source profile.
         generation = False
         cfg = before.copy()
         try:
@@ -320,11 +320,14 @@ def repair(iface, active, source, binary, account, state, work):
             require(run(["wg", "show", iface, "endpoints"]).decode().split() ==
                     [cfg["peer"], f"{endpoint}:{cfg['port']}"] and addresses(iface) == {cfg["ip"] + "/32"},
                     "The live candidate changed during verification")
-            if generation:
+            # A different hostname in DNS-only mode came from the source
+            # profile because the active file held a stale numeric address.
+            if generation or cfg["host"] != before["host"]:
                 require(active.read_bytes() == old_active and read_optional(source) == old_source,
                         "Profile changed during verification")
                 save(pending / "new.active", active_text(cfg, endpoint))
                 save(active, (pending / "new.active").read_bytes())
+            if generation:
                 save(source, (pending / "new.source").read_bytes())
             save(pending / "committed", b"verified\n")
             finish(pending, work)
