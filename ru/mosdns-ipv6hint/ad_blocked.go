@@ -10,15 +10,48 @@ import (
 	"github.com/AdguardTeam/urlfilter"
 	"github.com/AdguardTeam/urlfilter/filterlist"
 	"github.com/AdguardTeam/urlfilter/rules"
+	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"github.com/miekg/dns"
+	"github.com/spf13/cobra"
 )
 
 func init() {
 	sequence.MustRegMatchQuickSetup("ad_blocked", func(_ sequence.BQ, dir string) (sequence.Matcher, error) {
 		return newMatcher(dir)
 	})
+	// Bootstrap runs before GeoSite and the upstream resolvers are configured.
+	coremain.AddSubCmd(&cobra.Command{
+		Use:   "check-adlists DIR",
+		Short: "Validate both DNS blocklists without starting a listener.",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			m, err := newMatcher(args[0])
+			if err != nil {
+				return err
+			}
+			return m.Close()
+		},
+	})
+}
+
+// urlfilter silently skips invalid lines. Check each source before combining
+// them so an intact hosts list cannot hide an unusable AdGuard update.
+func hasDNSRule(list *filterlist.File) bool {
+	scanner := list.NewScanner()
+	for scanner.Scan() {
+		rule, _ := scanner.Rule()
+		switch r := rule.(type) {
+		case *rules.HostRule:
+			return len(r.Hostnames) > 0
+		case *rules.NetworkRule:
+			if r.IsHostLevelNetworkRule() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type matcher struct {
@@ -51,6 +84,9 @@ func newMatcher(dir string) (_ *matcher, err error) {
 			return nil, fmt.Errorf("ad_blocked: %w", openErr)
 		}
 		lists = append(lists, list)
+		if !hasDNSRule(list) {
+			return nil, fmt.Errorf("ad_blocked: no DNS rules recognized in %s", name)
+		}
 	}
 	storage, err := filterlist.NewRuleStorage(lists)
 	if err != nil {

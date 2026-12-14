@@ -6,6 +6,7 @@ import io
 import ipaddress
 import json
 from pathlib import Path
+import runpy
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -98,11 +99,17 @@ class UpdateAcceptance(unittest.TestCase):
     def current(self, source):
         return self.root / source / "current"
 
-    def apply(self, action):
+    def apply(self, action, *args):
         self.calls.append(action)
-        if action != "rotate":
+        if action == "geosite-preflight":
+            candidate, = args
+            self.assertNotEqual(candidate.parent.resolve(), self.current("geosite").resolve())
+            self.assertTrue(candidate.read_bytes())
+            self.assertFalse((self.root / "geosite" / "pending.json").exists())
+        elif action != "rotate":
             # This simulates a backend that can fail *after* changing its live set.
-            self.live[action] = (self.current(action) / "rules.txt").read_text()
+            source = "geosite" if action == "dns-restart" else action
+            self.live[source] = (self.current(source) / "rules.txt").read_text()
         if action in self.fail_next:
             self.fail_next.remove(action)
             raise RuntimeError(f"{action} hook failed")
@@ -139,7 +146,7 @@ class UpdateAcceptance(unittest.TestCase):
         release = Release(2)
         self.assertEqual(self.update(release), 0)
         self.assert_effects(release, {"geoip", "geosite"})
-        self.assertEqual(self.calls, ["geoip", "geosite", "rotate"])
+        self.assertEqual(self.calls, ["geoip", "geosite-preflight", "dns-restart", "rotate"])
         self.assertEqual(self.live["geoip"], "198.51.100.64/27\n")
         self.assertEqual(set(self.live["geosite"].splitlines()),
                          {f"{t}:site2{i}.example" for i, t in enumerate(updater.DOMAIN_TYPES)})
@@ -156,7 +163,7 @@ class UpdateAcceptance(unittest.TestCase):
         release.offline.add("geoip.dat.sha256sum")
         self.assertEqual(self.update(release), 1)
         self.assert_effects(release, {"geosite"})
-        self.assertEqual(self.calls, ["geosite", "rotate"])
+        self.assertEqual(self.calls, ["geosite-preflight", "dns-restart", "rotate"])
 
     def test_neither_available(self):
         release = Release(2)
@@ -189,15 +196,94 @@ class UpdateAcceptance(unittest.TestCase):
 
     def test_hook_failure_after_live_change_rolls_back_one_source(self):
         release = Release(2)
-        self.fail_next.add("geosite")
+        self.fail_next.add("dns-restart")
         self.assertEqual(self.update(release), 1)
         self.assert_effects(release, {"geoip"})
-        self.assertEqual(self.calls, ["geoip", "geosite", "geosite"])
+        self.assertEqual(self.calls, ["geoip", "geosite-preflight", "dns-restart", "dns-restart"])
         self.assertIn("geosite rolled-back", self.logs.getvalue())
         self.calls.clear()
         self.assertEqual(self.update(release), 0)
-        self.assertEqual(self.calls, ["geosite", "rotate"])
+        self.assertEqual(self.calls, ["geosite-preflight", "dns-restart", "rotate"])
         self.assert_effects(release, {"geoip", "geosite"})
+
+    def test_bad_geosite_candidate_leaves_the_resolver_running(self):
+        release = Release(2)
+        self.fail_next.add("geosite-preflight")
+        self.assertEqual(self.update(release), 1)
+        self.assert_effects(release, {"geoip"})
+        self.assertEqual(self.calls, ["geoip", "geosite-preflight"])
+        self.assertFalse((self.root / "geosite" / "pending.json").exists())
+
+    def test_geosite_preflight_precedes_publication_and_restart(self):
+        release = Release(2)
+        apply = self.apply
+
+        def observe(action, *args):
+            if action == "geosite-preflight":
+                self.assertEqual(self.current("geosite").resolve(), self.current_before["geosite"])
+                self.assertNotEqual(args[0].read_text(), self.live_before["geosite"])
+            apply(action, *args)
+
+        with patch.object(self, "apply", side_effect=observe):
+            self.assertEqual(self.update(release), 0)
+        self.assert_effects(release, {"geoip", "geosite"})
+        self.assertEqual(self.calls, ["geoip", "geosite-preflight", "dns-restart", "rotate"])
+
+    def test_dns_start_uses_previous_geosite_for_legacy_pending_update(self):
+        current = self.current("geosite")
+        previous = current.resolve()
+        unverified = current.parent / "version-unverified"
+        unverified.mkdir()
+        (unverified / "rules.txt").write_text("regexp:[\n")
+        updater.set_link(current, unverified.name)
+        journal = current.parent / "pending.json"
+        transaction = dict(current=previous.name, previous=None, apply=True)
+        journal.write_text(json.dumps(transaction))
+        cfg = self.root / "mosdns.yaml"
+        current_rules = str(current / "rules.txt")
+        cfg.write_text(f"files:\n  - {current_rules}\n")
+        runtime = self.root / "dns-runtime"
+        runtime.mkdir()
+        apply_data = Path(__file__).with_name("templates") / "apply-data.in"
+        prepare_dns = runpy.run_path(str(apply_data))["prepare_dns"]
+        with patch.dict(prepare_dns.__globals__, ROOT=self.root, CONFIG=cfg,
+                        DNS_RUNTIME=runtime, GEOSITE_RULES=current_rules):
+            prepare_dns()
+            selection = (runtime / cfg.name).read_text().split("  - ")[1].strip()
+            self.assertEqual(Path(selection).read_text(), self.live_before["geosite"])
+            transaction["geosite_verified"] = True
+            journal.write_text(json.dumps(transaction))
+            prepare_dns()
+            selection = (runtime / cfg.name).read_text().split("  - ")[1].strip()
+            self.assertEqual(selection, current_rules)
+        self.assertEqual(current.resolve(), unverified)
+
+    def test_bootstrap_checks_geosite_without_activating_services(self):
+        release = Release(2)
+
+        def verify(command, *, check):
+            self.assertTrue(check)
+            self.assertEqual(command[0], updater.APPLY)
+            self.apply(*command[1:])
+
+        with patch("sys.argv", ["geo_update.py", "--state-dir", str(self.root), "--no-apply"]), \
+                patch.object(updater, "download", release.download), \
+                patch.object(updater.subprocess, "run", side_effect=verify), contextlib.redirect_stdout(self.logs):
+            self.assertEqual(updater.main(), 0)
+        metadata = self.current("geosite") / "metadata.json"
+        self.assertEqual(json.loads(metadata.read_text())["tag"], release.tag)
+        self.assertEqual(self.calls, ["geosite-preflight"])
+        self.assertEqual(self.live, self.live_before)
+
+    def test_bootstrap_does_not_replace_geosite_if_preflight_fails(self):
+        for release in (self.initial, Release(2)):
+            self.calls.clear()
+            self.fail_next.add("geosite-preflight")
+            with patch.object(updater, "download", release.download), contextlib.redirect_stdout(self.logs):
+                self.assertEqual(updater.run(self.root, self.apply, bootstrap=True), 1)
+            self.assertEqual(self.current("geosite").resolve(), self.current_before["geosite"])
+            self.assertEqual(self.calls, ["geosite-preflight"])
+            self.assertEqual(self.live, self.live_before)
 
     def test_failed_rotation_is_retried(self):
         self.fail_next.add("rotate")

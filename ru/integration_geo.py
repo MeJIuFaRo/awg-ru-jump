@@ -22,9 +22,10 @@ import threading
 import time
 from unittest.mock import patch
 
+import ad_update
 import geo_update as updater
 from render import render, settings
-from test_geo_update import Release
+from test_geo_update import Release, field
 
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +36,7 @@ PHASES = {"before": 10, "after": 20}
 HOSTS = {f"{phase}.site{v}2.example": f"192.0.2.{offset + v}"
          for phase, offset in PHASES.items() for v in (1, 2)}
 HOSTS.update({
+    "localhost": "127.0.0.1",
     "ready.example": "192.0.2.254",
     "sub.ads.example": "192.0.2.31",
     "exact-hosts.example": "192.0.2.32",
@@ -206,17 +208,23 @@ class LiveBackend:
         functions = runpy.run_path(str(rendered / "apply-data"))
         self.load_geoip = functions["load_geoip"]
         self.rotate = functions["rotate"]
-        self.load_geoip.__globals__.update(ROOT=root, FAMILY_TABLE=f"inet {TABLE}", NFT=shutil.which("nft"))
+        self.preflight_dns = functions["preflight_dns"]
+        geosite_rules = str(root / "geosite/current/rules.txt")
+        preflight_config = root / "preflight.yaml"
+        (rendered / "mosdns").symlink_to(mosdns)
+        self.load_geoip.__globals__.update(
+            ROOT=root, FAMILY_TABLE=f"inet {TABLE}", NFT=shutil.which("nft"),
+            LIB=rendered, CONFIG=preflight_config, GEOSITE_RULES=geosite_rules, DNS_RUNTIME=root / "runtime",
+        )
         adlists = root / "adlists"
         adlists.mkdir()
         (adlists / "adguard.txt").write_text(ADGUARD_LIST, encoding="ascii")
         (adlists / "stevenblack.txt").write_text(HOSTS_LIST, encoding="ascii")
         config = (rendered / "mosdns.yaml").read_text()
         for original, local in (
-            ("/var/lib/awg-geo/geosite/current/rules.txt", str(root / "geosite/current/rules.txt")),
+            ("/var/lib/awg-geo/geosite/current/rules.txt", geosite_rules),
             ("ad_blocked /var/lib/awg-geo/adlists", f"ad_blocked {adlists}"),
             (f"tcp://{values['DNS_IP']}:53", upstreams["amnezia"].url),
-            (f"{values['BRIDGE_GW']}:1053", f"127.0.0.1:{DNS_PORT}"),
             ("inet,awg_geo,", f"inet,{TABLE},"),
         ):
             require(original in config, f"fixture substitution missing: {original}")
@@ -226,8 +234,9 @@ class LiveBackend:
                        rf"[ \t]+dial_addr:[ \t]+{re.escape(dial_addr)}[ \t]*\n")
             config, count = re.subn(pattern, rf"\g<1>{upstreams['yandex'].url}\n", config)
             require(count == 1, f"invalid number of fixture Yandex endpoints for {dial_addr}: {count}")
+        preflight_config.write_text(config)
         self.config = root / "mosdns.yaml"
-        self.config.write_text(config)
+        self.config.write_text(config.replace(f"{values['BRIDGE_GW']}:1053", f"127.0.0.1:{DNS_PORT}"))
 
     def stop(self):
         if self.process is not None:
@@ -236,12 +245,14 @@ class LiveBackend:
             self.process.wait(timeout=5)
             self.process = None
 
-    def apply(self, source):
+    def apply(self, source, *args):
         self.hooks.append(source)
         if source == "geoip":
             self.load_geoip()
         elif source == "rotate":
             self.rotate()
+        elif source == "geosite-preflight":
+            self.preflight_dns(geosite=args[0])
         else:
             self.stop()
             self.process = subprocess.Popen([self.mosdns, "start", "-c", self.config, "-d", self.root])
@@ -297,8 +308,31 @@ class LiveBackend:
         return hashes, hits, upstream_paths
 
 
+def check_adlist_rejection(backend):
+    directory = backend.root / "adlists"
+    broken = b"! Title: AdGuard DNS filter\n||ads.example^$unknownmodifier\n"
+    hosts = b"# Title: StevenBlack/hosts\n# Number of unique domains: 1\n0.0.0.0 ordinary.example\n"
+    backend.hooks.clear()
+    with patch.object(ad_update, "download", side_effect=[broken, hosts]):
+        code = ad_update.run(directory, lambda: backend.apply("dns-restart"), backend.preflight_dns)
+    require(code == 1, "invalid AdGuard did not report a partial update")
+    require(backend.hooks == ["dns-restart"], "expected one restart for the valid hosts update")
+    require(ad_update.read_pair(directory)["adguard.txt"] == ADGUARD_LIST.encode(), "lost working AdGuard")
+    query("sub.ads.example", rcode=3)
+    query("ordinary.example", rcode=3)
+    query("exact-hosts.example")  # Removed from the valid hosts update.
+    print(json.dumps(dict(adlists_preflight_rejection="PASS")))
+
+
 def check_case(root, mosdns, upstreams, enabled):
     backend = LiveBackend(root, mosdns, upstreams)
+    if enabled == set(updater.CATEGORIES):
+        # At installation there is no nft table, DNS service or current GeoSite yet.
+        with patch.object(updater, "download", Release(1).download):
+            require(updater.run(root / "bootstrap", backend.apply, bootstrap=True) == 0,
+                    "standalone GeoSite preflight failed")
+        require(backend.hooks == ["geosite-preflight"], "bootstrap activated services")
+        backend.hooks.clear()
     table()
     try:
         with patch.object(updater, "download", Release(1).download):
@@ -329,15 +363,31 @@ def check_case(root, mosdns, upstreams, enabled):
         expected_paths = baseline_paths[::-1] if geosite_updated else baseline_paths
         require(new_paths == expected_paths, f"wrong active DNS upstreams: {new_paths}")
         backend.check_ad_filter("blocked.site22.example" if geosite_updated else "blocked.site12.example")
-        expected_hooks = [s for s in updater.CATEGORIES if s in enabled]
+        expected_hooks = ["geoip"] if "geoip" in enabled else []
         if geosite_updated:
-            expected_hooks.append("rotate")
+            expected_hooks.extend(("geosite-preflight", "dns-restart", "rotate"))
         require(backend.hooks == expected_hooks, f"unexpected hooks {backend.hooks}")
         warm_slots = dns_slots(HOSTS["before.site12.example"])
         require(len(warm_slots) == (1 if geosite_updated else 2), f"wrong warm DNS sets: {warm_slots}")
         print(json.dumps(dict(available=sorted(enabled), before=before, after=after, baseline_hits=old_hits,
                               active_hits=new_hits, baseline_upstreams=old_paths, active_upstreams=new_paths,
                               hooks=backend.hooks, warm_dns_retained=True, ad_filter=True, result="PASS")))
+        if enabled == set(updater.CATEGORIES):
+            current = root / "geosite/current"
+            previous_selection = current.resolve()
+            running_resolver = backend.process
+            bad_release = Release(2)
+            bad_rule = field(1, 1) + field(2, b"[")
+            bad_release.set_data("geosite", field(1, field(1, b"CATEGORY-RU") + field(2, bad_rule)))
+            backend.hooks.clear()
+            with patch.object(updater, "download", bad_release.download):
+                require(updater.run(root, backend.apply) == 1, "invalid GeoSite update was accepted")
+            require(current.resolve() == previous_selection, "invalid GeoSite changed current")
+            require(backend.hooks == ["geosite-preflight"], f"invalid GeoSite invoked {backend.hooks}")
+            require(backend.process is running_resolver, "invalid GeoSite restarted DNS")
+            query("ready.example")
+            print(json.dumps(dict(geosite_preflight_rejection="PASS")))
+            check_adlist_rejection(backend)
     finally:
         backend.stop()
         command("nft", "delete", "table", "inet", TABLE)

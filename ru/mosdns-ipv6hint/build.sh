@@ -4,7 +4,7 @@
 set -eu
 test "$#" -eq 1
 target=$(realpath -m -- "$1")
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export CGO_ENABLED=0
@@ -80,4 +80,4 @@ go mod download
 go mod verify
 go mod edit -replace "$filter@$filter_version=../urlfilter"
 go test -p 2 -mod=readonly "./$ipv6_package" "./$ad_package"
-go build -p 2 -mod=readonly -trimpath -ldflags '-s -w -X main.version=v5.3.4+awg-ipv4dns.3' -o "$target" .
+go build -p 2 -mod=readonly -trimpath -ldflags '-s -w -X main.version=v5.3.4+awg-ipv4dns.4' -o "$target" .

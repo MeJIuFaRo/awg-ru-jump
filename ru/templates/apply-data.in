@@ -19,6 +19,7 @@ ROOT = Path("/var/lib/awg-geo")
 LIB = Path("/usr/local/lib/awg-geo")
 CONFIG = Path("/etc/awg-geo/mosdns.yaml")
 DNS_RUNTIME = Path("/run/awg-geo-dns")
+GEOSITE_RULES = "/var/lib/awg-geo/geosite/current/rules.txt"
 ADLIST_MATCHER = re.compile(r"(?m)^([ \t]*-[ \t]+)[\"']?ad_blocked[ \t]+[^\n]+$")
 FAMILY_TABLE = "inet awg_geo"
 NFT = "/usr/sbin/nft"
@@ -44,6 +45,14 @@ def save_dns(periodic=False):
         record = next(item["set"] for item in json.loads(result)["nftables"] if "set" in item)
         snapshot[slot] = [str(ipaddress.IPv4Address(ip)) for ip in record.get("elem", [])]
     atomic_text(path, json.dumps(snapshot))
+
+def shutdown_snapshot():
+    # A ruleset reload can remove the table before ExecStop. Keep the last
+    # checkpoint in this case, but propagate nft errors (including permission errors).
+    tables = json.loads(subprocess.check_output([NFT, "-j", "list", "tables"], text=True))
+    if any((table["family"], table["name"]) == ("inet", "awg_geo")
+           for entry in tables["nftables"] if (table := entry.get("table"))):
+        save_dns()
 
 def restore_dns():
     path = ROOT / "dns-sets.json"
@@ -105,8 +114,33 @@ def pin_adlists(work):
     return pinned
 
 
-def dns_config(work, candidate=None):
+def previous_geosite():
+    directory = ROOT / "geosite"
+    try:
+        transaction = json.loads((directory / "pending.json").read_text())
+    except FileNotFoundError:
+        return None
+    if transaction.get("geosite_verified") is True:
+        return None
+    previous = transaction["current"]
+    if not previous or Path(previous).name != previous or not previous.startswith("version-"):
+        raise RuntimeError("No previous GeoSite snapshot for the interrupted update")
+    return directory / previous / "rules.txt"
+
+
+def dns_config(work, candidate=None, *, geosite=None):
     config = CONFIG.read_text(encoding="utf-8")
+    if geosite is None:
+        previous = previous_geosite()
+        if previous is not None:
+            geosite = work / "geosite-rules.txt"
+            geosite.write_bytes(previous.read_bytes())
+    if geosite is not None:
+        if GEOSITE_RULES not in config:
+            raise ValueError("GeoSite rules path missing from the DNS configuration")
+        if not geosite.stat().st_size:
+            raise RuntimeError("Empty GeoSite matcher")
+        config = config.replace(GEOSITE_RULES, str(geosite))
     matches = list(ADLIST_MATCHER.finditer(config))
     if not matches and candidate is None:
         return config  # Allow the original resolver before ad filtering is configured.
@@ -122,14 +156,14 @@ def prepare_dns():
     (DNS_RUNTIME / "mosdns.yaml").write_text(config, encoding="utf-8")
 
 
-def preflight_dns(candidate=None):
+def preflight_dns(candidate=None, *, geosite=None):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    with tempfile.TemporaryDirectory(prefix="awg-geo-check-", dir="/run") as work:
+    with tempfile.TemporaryDirectory(prefix="awg-geo-check-", dir=DNS_RUNTIME.parent) as work:
         work = Path(work)
         cfg = work / "check.yaml"
-        config = dns_config(work, candidate)
+        config = dns_config(work, candidate, geosite=geosite)
         cfg.write_text(config.replace("@BRIDGE_GW@:1053", f"127.0.0.1:{port}"), encoding="utf-8")
         proc = subprocess.Popen([LIB / "mosdns", "start", "-c", cfg, "-d", work])
         try:
@@ -147,9 +181,7 @@ def restart_dns():
 
 
 def apply_geosite():
-    if not (ROOT / "geosite/current/rules.txt").stat().st_size:
-        raise RuntimeError("Empty GeoSite matcher")
-    preflight_dns()
+    preflight_dns(geosite=previous_geosite() or ROOT / "geosite/current/rules.txt")
     restart_dns()
 
 
@@ -178,9 +210,11 @@ def start_base():
 
 if __name__ == "__main__":
     actions = {"geoip": load_geoip, "geosite": apply_geosite, "rotate": rotate,
+               "geosite-preflight": lambda: preflight_dns(geosite=Path(sys.argv[2])),
                "adlists-preflight": lambda: preflight_dns(Path(sys.argv[2])),
                "dns-prepare": prepare_dns, "dns-restart": restart_dns,
-               "base-start": start_base, "snapshot": save_dns, "checkpoint": lambda: save_dns(periodic=True)}
+               "dns-ready": lambda: await_dns("@BRIDGE_GW@", 1053),
+               "base-start": start_base, "snapshot": shutdown_snapshot, "checkpoint": lambda: save_dns(periodic=True)}
     if sys.argv[1] in ("rotate", "base-start", "snapshot", "checkpoint"):
         with (ROOT / ".dns-checkpoint.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
